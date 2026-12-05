@@ -27,7 +27,7 @@ import time
 
 from aiohttp import web, WSMsgType
 
-SERVER_VERSION = "2.1.1"
+SERVER_VERSION = "2.2.0"
 log = logging.getLogger("rm-server")
 
 
@@ -388,9 +388,109 @@ def build_app(data_dir, cfg=None):
                 except OSError as ex:
                     log.warning("STUN %s:%s not started: %s", host, port, ex)
             log.info("built-in STUN on UDP %s", port)
+        zone = (cfg or {}).get("dns_zone")
+        if zone:
+            loop = asyncio.get_running_loop()
+            ns = (cfg or {}).get("public") or zone
+            try:
+                await loop.create_datagram_endpoint(lambda: DnsUdp(zone, ns), local_addr=("0.0.0.0", 53))
+                app["dns_tcp"] = await asyncio.start_server(lambda r, w: dns_tcp(r, w, zone, ns), "0.0.0.0", 53)
+                log.info("certificate DNS for %s on port 53", zone)
+            except OSError as ex:
+                log.warning("DNS port 53 not started: %s", ex)
     app.on_startup.append(start_stun)
     return app
 
+
+
+# ============================================================== tiny authoritative DNS (only for the HTTPS certificate)
+# When the ISP blocks TCP 80/443, Let's Encrypt checks a TXT record instead (DNS-01).
+# At the domain provider ONE record delegates  _acme-challenge.<domain>  (NS) to this server,
+# certbot's hook writes the token to ACME_TXT and we answer Let's Encrypt here. Nothing else is served.
+ACME_TXT = "/var/lib/rm-server/acme_txt"
+
+
+def _dns_name(data, off):
+    labels = []
+    while True:
+        n = data[off]
+        if n == 0:
+            return ".".join(labels).lower(), off + 1
+        if n & 0xC0:
+            raise ValueError("compression in question")
+        labels.append(data[off + 1:off + 1 + n].decode("ascii", "replace"))
+        off += 1 + n
+
+
+def _dns_enc(name):
+    return b"".join(bytes([len(x)]) + x.encode() for x in name.strip(".").split(".")) + b"\0"
+
+
+def dns_answer(q, zone, ns_host):
+    if len(q) < 12:
+        return None
+    tid, flags = q[:2], int.from_bytes(q[2:4], "big")
+    if flags & 0x8000 or int.from_bytes(q[4:6], "big") != 1:
+        return None
+    name, off = _dns_name(q, 12)
+    qtype = int.from_bytes(q[off:off + 2], "big")
+    question = q[12:off + 4]
+    rd = flags & 0x0100
+    if not (name == zone or name.endswith("." + zone)):
+        return tid + (0x8000 | rd | 5).to_bytes(2, "big") + b"\0\1\0\0\0\0\0\0" + question   # REFUSED
+    soa = (_dns_enc(ns_host) + _dns_enc("hostmaster." + zone) + int(time.time()).to_bytes(4, "big") +
+           (3600).to_bytes(4, "big") + (600).to_bytes(4, "big") + (86400).to_bytes(4, "big") + (5).to_bytes(4, "big"))
+    rr = lambda t, rdata, ttl=5: b"\xc0\x0c" + t.to_bytes(2, "big") + b"\0\1" + ttl.to_bytes(4, "big") + len(rdata).to_bytes(2, "big") + rdata
+    answers = []
+    if name == zone and qtype in (16, 255):
+        vals = ["rm-remote-ok"]
+        try:
+            with open(ACME_TXT, encoding="utf-8") as f:
+                vals += [l.strip() for l in f if l.strip()]
+        except OSError:
+            pass
+        for v in vals:
+            b = v.encode()[:255]
+            answers.append(rr(16, bytes([len(b)]) + b))
+    elif name == zone and qtype == 6:
+        answers.append(rr(6, soa, 60))
+    elif name == zone and qtype == 2:
+        answers.append(rr(2, _dns_enc(ns_host), 60))
+    hdr = tid + (0x8400 | rd).to_bytes(2, "big") + b"\0\1" + len(answers).to_bytes(2, "big")
+    if answers:
+        return hdr + b"\0\0\0\0" + question + b"".join(answers)
+    auth = b"\xc0\x0c" + (6).to_bytes(2, "big") + b"\0\1" + (5).to_bytes(4, "big") + len(soa).to_bytes(2, "big") + soa
+    return hdr + b"\0\1\0\0" + question + auth
+
+
+class DnsUdp(asyncio.DatagramProtocol):
+    def __init__(self, zone, ns_host):
+        self.zone, self.ns = zone, ns_host
+
+    def connection_made(self, t):
+        self.t = t
+
+    def datagram_received(self, data, addr):
+        try:
+            r = dns_answer(data, self.zone, self.ns)
+            if r:
+                self.t.sendto(r, addr)
+        except Exception:
+            pass
+
+
+async def dns_tcp(reader, writer, zone, ns_host):
+    try:
+        n = int.from_bytes(await asyncio.wait_for(reader.readexactly(2), 10), "big")
+        q = await asyncio.wait_for(reader.readexactly(n), 10)
+        r = dns_answer(q, zone, ns_host)
+        if r:
+            writer.write(len(r).to_bytes(2, "big") + r)
+            await writer.drain()
+    except Exception:
+        pass
+    finally:
+        writer.close()
 
 # ============================================================== managed from the Admin tool (signed via GitHub)
 # ============================================================== licensing common (RSA-2048, PKCS#1 v1.5, SHA-256)
@@ -738,7 +838,9 @@ def main():
         ctx.load_cert_chain(cert, key)
     cfg = {"stun_port": stun_port, "turn_url": turn_url if relay else "", "turn_secret": turn_secret,
            "stun": f"stun:{public}:{stun_port}" if (public and stun_port) else "",
-           "public": public, "port": port, "https": bool(ctx)}
+           "public": public, "port": port, "https": bool(ctx),
+           "dns_zone": (f"_acme-challenge.{public}".lower() if (cfg_admin.get("cert_mode") or loc.get("cert_mode")) == "dns"
+                        and public and not public.replace(".", "").isdigit() else "")}
     log.info("Remote Managing RD server %s on %s:%s (%s) public=%s stun=%s relay=%s admin-sync=%s", SERVER_VERSION,
              a.host, port, "https" if ctx else "http", public or "?", cfg["stun"] or "off",
              "on" if cfg["turn_url"] else "off", "on" if loc.get("repo") else "off")
