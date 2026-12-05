@@ -27,7 +27,7 @@ import time
 
 from aiohttp import web, WSMsgType
 
-SERVER_VERSION = "2.1.0"
+SERVER_VERSION = "2.1.1"
 log = logging.getLogger("rm-server")
 
 
@@ -615,6 +615,21 @@ def code_dir():
     return _o.environ.get("RM_CODE_DIR") or _o.path.join(base, "code")
 
 
+def raw_to_api(url):
+    """raw.githubusercontent.com/<o>/<r>/<branch>/<path>?.. -> api.github.com contents URL (some ISPs block raw)."""
+    if not url.startswith(GH_RAW + "/"):
+        return None
+    rest = url[len(GH_RAW) + 1:].split("?", 1)[0]
+    parts = rest.split("/", 3)
+    if len(parts) < 4:
+        return None
+    o, r, br, path = parts
+    return f"{GH_API}/repos/{o}/{r}/contents/{path}?ref={br}"
+
+
+RAW_BLOCKED_UNTIL = [0.0]          # raw.githubusercontent.com unreachable -> use the API for an hour
+
+
 LOCAL_CONF = "/etc/rm-server/local.json"      # written once by install.sh: repo, public key, TURN secret, certs
 
 
@@ -638,17 +653,30 @@ async def admin_sync(app):
     while True:
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as http:
-                async with http.get(url, params={"t": str(int(time.time()))}) as r:
-                    if r.status == 200:
-                        blob = json.loads(await r.text())["blob"]
+                async def fetch(u):
+                    """raw.githubusercontent.com first; if this ISP blocks it -> GitHub API."""
+                    if time.time() >= RAW_BLOCKED_UNTIL[0]:
+                        try:
+                            async with http.get(u, params={"t": str(int(time.time()))},
+                                                timeout=aiohttp.ClientTimeout(total=12)) as rr:
+                                return rr.status, await rr.read()
+                        except Exception:
+                            RAW_BLOCKED_UNTIL[0] = time.time() + 3600
+                            log.info("raw.githubusercontent.com unreachable - using api.github.com")
+                    async with http.get(raw_to_api(u), headers={"Accept": "application/vnd.github.raw",
+                                                                "User-Agent": "rm-server"}) as rr:
+                        return rr.status, await rr.read()
+                st, body = await fetch(url)
+                if True:
+                    if st == 200:
+                        blob = json.loads(body.decode())["blob"]
                         p = verify_blob(loc["pubkey_n"], int(loc.get("pubkey_e") or 65537), blob)
                         if not p:
                             log.warning("admin manifest: BAD SIGNATURE - ignored")
                         else:
                             restart = False
                             if version_tuple(p.get("version", "0")) > version_tuple(SERVER_VERSION):
-                                async with http.get(p["code_url"], params={"t": str(int(time.time()))}) as rc:
-                                    code = await rc.read()
+                                _, code = await fetch(p["code_url"])
                                 if hashlib.sha256(code).hexdigest() == p["sha256"]:
                                     compile(code, "rm_server.py", "exec")
                                     me = os.path.abspath(__file__)
